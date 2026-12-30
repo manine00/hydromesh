@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HydroMesh — Distributed Water Physics Simulator</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <div class="brand-title">HydroMesh</div>
+        <div class="brand-sub">Distributed 2D Shallow-Water Simulator &amp; Benchmark Lab</div>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi"><span class="kpi-label">Transport</span><span id="kpiTransport" class="kpi-val badge">SIM</span></div>
+      <div class="kpi"><span class="kpi-label">Nodes / Topo</span><span id="kpiTopo" class="kpi-val">4 (2×2)</span></div>
+      <div class="kpi"><span class="kpi-label">Step</span><span id="kpiStep" class="kpi-val">0</span></div>
+      <div class="kpi"><span class="kpi-label">Step Time</span><span id="kpiStepMs" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Throughput</span><span id="kpiMCells" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Halo Traffic</span><span id="kpiHalo" class="kpi-val">—</span></div>
+      <div class="kpi"><span class="kpi-label">Imbalance</span><span id="kpiImbalance" class="kpi-val">1.00×</span></div>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="sim">Live Cluster</button>
+      <button class="tab" data-tab="bench">Benchmark Lab</button>
+    </nav>
+  </header>
+
+  <!-- TAB 1: LIVE SIMULATION & CLUSTER CONTROL -->
+  <main id="tab-sim" class="workspace">
+    <section class="stage-col">
+      <div class="toolbar">
+        <div class="btn-group">
+          <button id="btnPlayPause" class="btn primary">Pause</button>
+          <button id="btnStep" class="btn">Step +1</button>
+          <select id="selPreset" class="select">
+            <option value="dambreak">Preset: Dam Break</option>
+            <option value="ripple">Preset: Central Ripple</option>
+            <option value="doubleslit">Preset: Double-Slit</option>
+            <option value="twindrop">Preset: Twin Drop</option>
+            <option value="coastal">Preset: Coastal Tsunami</option>
+          </select>
+          <button id="btnReset" class="btn">Reset</button>
+        </div>
+
+        <div class="btn-group">
+          <button class="btn tool active" data-tool="splash">Splash</button>
+          <button class="btn tool" data-tool="wall">Draw Wall</button>
+          <button class="btn tool" data-tool="erase">Erase Wall</button>
+        </div>
+
+        <div class="btn-group toggles">
+          <label class="chk"><input type="checkbox" id="chkBorders" checked /> Node Borders</label>
+          <label class="chk"><input type="checkbox" id="chkHeat" /> Load Heat</label>
+        </div>
+      </div>
+
+      <div class="canvas-wrap">
+        <canvas id="waterCanvas" width="768" height="768"></canvas>
+        <div id="canvasHint" class="canvas-hint">Click or drag on the water to create waves or draw obstacles</div>
+      </div>
+
+      <div class="telemetry-row">
+        <div class="panel">
+          <div class="panel-head">
+            <span>Step Time Breakdown (ms)</span>
+            <span class="legend-inline">
+              <i class="dot comp"></i>Compute
+              <i class="dot comm"></i>Halo Comm
+              <i class="dot sync"></i>Sync
+            </span>
+          </div>
+          <canvas id="historyChart" class="mini-chart"></canvas>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>Per-Node Workload (ms/step)</span>
+            <span id="repartBadge" class="muted">Repartitions: 0</span>
+          </div>
+          <canvas id="nodeBarChart" class="mini-chart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <aside class="control-col">
+      <div class="panel">
+        <div class="panel-head"><span>Dynamic Cluster Scaling</span><span id="hostCpuBadge" class="muted"></span></div>
+
+        <div class="field">
+          <label>Worker Nodes (<strong id="valNodes">4</strong>)</label>
+          <div class="node-stepper">
+            <button id="btnNodeMinus" class="btn small">−1</button>
+            <input id="rngNodes" type="range" min="1" max="16" value="4" />
+            <button id="btnNodePlus" class="btn small">+1</button>
+          </div>
+          <div class="quick-pills" id="nodePills">
+            <button class="pill" data-n="1">1</button>
+            <button class="pill" data-n="2">2</button>
+            <button class="pill" data-n="4">4</button>
+            <button class="pill" data-n="6">6</button>
+            <button class="pill" data-n="8">8</button>
+            <button class="pill" data-n="12">12</button>
+            <button class="pill" data-n="16">16</button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label>Partitioning</label>
+            <select id="selPartition" class="select full">
+              <option value="2d">2D Grid (Min Halo)</option>
+              <option value="1d">1D Strips (Row)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Node Transport</label>
+            <select id="selTransport" class="select full">
+              <option value="sim">Simulated (Virtual Net)</option>
+              <option value="tcp">Real Multi-Process TCP</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label>Grid Resolution</label>
+            <select id="selGrid" class="select full">
+              <option value="128">128 × 128</option>
+              <option value="256" selected>256 × 256</option>
+              <option value="384">384 × 384</option>
+              <option value="512">512 × 512</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Steps / Tick</label>
+            <select id="selStepsPerTick" class="select full">
+              <option value="1">1×</option>
+              <option value="2" selected>2×</option>
+              <option value="4">4×</option>
+              <option value="8">8×</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><span>Simulated Network &amp; Stragglers</span></div>
+
+        <div class="field">
+          <div class="label-row"><label>One-Way Latency</label><span id="valLatency">0.0 ms</span></div>
+          <input id="rngLatency" type="range" min="0" max="10" step="0.2" value="0" />
+        </div>
+
+        <div class="field">
+          <div class="label-row"><label>Network Jitter (±)</label><span id="valJitter">0.0 ms</span></div>
+          <input id="rngJitter" type="range" min="0" max="3" step="0.1" value="0" />
+        </div>
+
+        <div class="field">
+          <div class="label-row"><label>Bandwidth Cap</label><span id="valBandwidth">Unlimited</span></div>
+          <input id="rngBandwidth" type="range" min="0" max="100" step="2" value="0" />
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label>Straggler Node</label>
+            <select id="selStragglerNode" class="select full">
+              <option value="-1">None</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="label-row"><label>Slowdown</label><span id="valStraggler">1.0×</span></div>
+            <input id="rngStraggler" type="range" min="1" max="6" step="0.5" value="1" />
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><span>Active Nodes</span><span id="nodeCountTag" class="muted"></span></div>
+        <div id="nodeList" class="node-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- TAB 2: BENCHMARK LAB -->
+  <main id="tab-bench" class="bench-workspace hidden">
+    <section class="panel bench-controls">
+      <div class="panel-head">
+        <span>Distributed Scaling Benchmark Suite</span>
+        <span id="benchProgressText" class="muted">Idle</span>
+      </div>
+      <div class="bench-form">
+        <div class="field">
+          <label>Suite</label>
+          <select id="bSuite" class="select full">
+            <option value="strong">Strong Scaling (Fixed Grid, Varying N)</option>
+            <option value="weak">Weak Scaling (Fixed Work/Node)</option>
+            <option value="partition">Partitioning: 2D Grid vs 1D Strips</option>
+            <option value="latency">Network Latency Sensitivity</option>
+            <option value="transport">Transport: Simulated vs Real TCP</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Grid (WxH)</label>
+          <input id="bGrid" class="input" value="384x384" />
+        </div>
+        <div class="field">
+          <label>Node Counts</label>
+          <input id="bNodes" class="input" value="1,2,4,6,8" />
+        </div>
+        <div class="field">
+          <label>Steps</label>
+          <input id="bSteps" class="input" type="number" value="50" min="10" max="500" />
+        </div>
+        <div class="field">
+          <label>Transport</label>
+          <select id="bTransport" class="select full">
+            <option value="sim">Simulated</option>
+            <option value="tcp">Real TCP</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Base Latency (ms)</label>
+          <input id="bLatency" class="input" type="number" step="0.25" value="0" min="0" />
+        </div>
+        <div class="field bench-actions">
+          <button id="btnRunBench" class="btn primary">Run Benchmark</button>
+          <button id="btnCancelBench" class="btn" disabled>Cancel</button>
+          <button id="btnExportCSV" class="btn" disabled>CSV</button>
+          <button id="btnExportJSON" class="btn" disabled>JSON</button>
+        </div>
+      </div>
+      <div class="progress-bar"><div id="benchProgressBar" class="progress-fill" style="width:0%"></div></div>
+    </section>
+
+    <section class="bench-charts">
+      <div class="panel">
+        <div class="panel-head"><span>Speedup S(N) vs Ideal Linear</span></div>
+        <canvas id="bChartSpeedup" class="bench-canvas"></canvas>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>Step Breakdown: Compute / Halo Comm / Sync (ms)</span></div>
+        <canvas id="bChartBreakdown" class="bench-canvas"></canvas>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><span>Benchmark Results Table</span></div>
+      <div class="table-wrap">
+        <table id="benchTable">
+          <thead>
+            <tr>
+              <th>Case</th><th>Nodes</th><th>Topo</th><th>Grid</th><th>Mode</th>
+              <th>Avg Step (ms)</th><th>P95 (ms)</th><th>Compute</th><th>Halo Comm</th><th>Sync</th>
+              <th>MCells/s</th><th>Speedup</th><th>Efficiency</th><th>Halo (KB)</th>
+            </tr>
+          </thead>
+          <tbody><tr><td colspan="14" class="empty">Run a benchmark suite above to collect scaling measurements.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
