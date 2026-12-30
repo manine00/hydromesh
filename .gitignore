@@ -1,0 +1,15 @@
+# Compiled binaries
+/hydromesh
+/hydromesh.exe
+*.exe
+*.test
+*.out
+
+# Generated benchmark reports
+reports/*.html
+reports/*.csv
+reports/*.json
+
+# OS files
+.DS_Store
+Thumbs.db
