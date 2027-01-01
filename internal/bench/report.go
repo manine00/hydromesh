@@ -13,8 +13,9 @@ import (
 func FormatASCII(rep *Report) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n=== HydroMesh Distributed Benchmark (%s) ===\n", strings.ToUpper(string(rep.Suite)))
-	fmt.Fprintf(&b, "Host: %d CPUs | %s (%s/%s) | Steps: %d (+%d warmup) | Preset: %s\n\n",
-		rep.NumCPU, rep.GoVersion, rep.GOOS, rep.GOARCH, rep.Config.Steps, rep.Config.WarmupSteps, rep.Config.Preset)
+	fmt.Fprintf(&b, "Host: %d CPUs | %s (%s/%s) | Steps: %d (+%d warmup) | Preset: %s | Prec: %s | Overlap: %v | Batch: %d\n\n",
+		rep.NumCPU, rep.GoVersion, rep.GOOS, rep.GOARCH, rep.Config.Steps, rep.Config.WarmupSteps, rep.Config.Preset,
+		rep.Config.Precision, rep.Config.OverlapHalo, rep.Config.BatchSize)
 
 	header := fmt.Sprintf("%-18s %4s %-6s %-9s %-4s %8s %8s %8s %8s %8s %7s %7s %8s",
 		"Case", "N", "Topo", "Grid", "Mode", "Step(ms)", "Comp(ms)", "Comm(ms)", "Sync(ms)", "MCell/s", "Speedup", "Eff(%)", "Halo(KB)")
@@ -55,7 +56,7 @@ func WriteCSV(path string, rep *Report) error {
 
 	if err := w.Write([]string{
 		"label", "node_count", "px", "py", "grid_w", "grid_h", "total_cells",
-		"partition", "transport", "latency_ms", "steps",
+		"partition", "transport", "precision", "overlap_halo", "batch_size", "latency_ms", "steps",
 		"avg_step_ms", "p50_step_ms", "p95_step_ms",
 		"avg_compute_ms", "avg_comm_ms", "avg_sync_ms", "comm_ratio",
 		"mcells_per_sec", "halo_kb_per_step", "speedup", "efficiency", "load_imbalance",
@@ -74,6 +75,9 @@ func WriteCSV(path string, rep *Report) error {
 			fmt.Sprintf("%d", p.TotalCells),
 			string(p.Partition),
 			string(p.Transport),
+			string(p.Precision),
+			fmt.Sprintf("%t", p.OverlapHalo),
+			fmt.Sprintf("%d", p.BatchSize),
 			fmt.Sprintf("%.3f", p.LatencyMs),
 			fmt.Sprintf("%d", p.Steps),
 			fmt.Sprintf("%.4f", p.AvgStepMs),

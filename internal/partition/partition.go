@@ -229,12 +229,18 @@ func (p *Plan) NodeAt(gx, gy int) (nodeID, lx, ly int, ok bool) {
 	return -1, 0, 0, false
 }
 
-// Scatter slices a GlobalState into per-node SubGrids matching this partition plan.
+// Scatter slices a GlobalState into per-node float64 SubGrids matching this partition plan.
 func (p *Plan) Scatter(st *physics.GlobalState) []*physics.SubGrid {
+	return p.ScatterWithPrecision(st, physics.PrecisionF64)
+}
+
+// ScatterWithPrecision slices a GlobalState into per-node SubGrids in the requested precision.
+func (p *Plan) ScatterWithPrecision(st *physics.GlobalState, prec physics.Precision) []*physics.SubGrid {
+	prec = physics.NormalizePrecision(prec)
 	grids := make([]*physics.SubGrid, len(p.Domains))
 	for i, dom := range p.Domains {
 		r := dom.Rect
-		sg := physics.NewSubGrid(r.W, r.H, dom.Edges)
+		sg := physics.NewSubGridWithPrecision(r.W, r.H, dom.Edges, prec)
 		for ly := 0; ly < r.H; ly++ {
 			gy := r.Y0 + ly
 			gRow := gy * st.W
@@ -243,11 +249,7 @@ func (p *Plan) Scatter(st *physics.GlobalState) []*physics.SubGrid {
 				gx := r.X0 + lx
 				gIdx := gRow + gx
 				sIdx := sRow + (lx + 1)
-				sg.HField[sIdx] = st.HData[gIdx]
-				sg.U[sIdx] = st.UData[gIdx]
-				sg.V[sIdx] = st.VData[gIdx]
-				sg.B[sIdx] = st.BData[gIdx]
-				sg.Solid[sIdx] = st.Solid[gIdx]
+				sg.SetCell(sIdx, st.HData[gIdx], st.UData[gIdx], st.VData[gIdx], st.BData[gIdx], st.Solid[gIdx])
 			}
 		}
 		sg.ApplyGlobalBoundaryStatic()
@@ -258,7 +260,7 @@ func (p *Plan) Scatter(st *physics.GlobalState) []*physics.SubGrid {
 	return grids
 }
 
-// Gather reassembles per-node SubGrids back into a full GlobalState.
+// Gather reassembles per-node SubGrids (float64 or float32) back into a full GlobalState.
 func (p *Plan) Gather(grids []*physics.SubGrid) *physics.GlobalState {
 	st := physics.NewGlobalState(p.GlobalW, p.GlobalH)
 	for i, dom := range p.Domains {
@@ -272,11 +274,7 @@ func (p *Plan) Gather(grids []*physics.SubGrid) *physics.GlobalState {
 				gx := r.X0 + lx
 				gIdx := gRow + gx
 				sIdx := sRow + (lx + 1)
-				st.HData[gIdx] = sg.HField[sIdx]
-				st.UData[gIdx] = sg.U[sIdx]
-				st.VData[gIdx] = sg.V[sIdx]
-				st.BData[gIdx] = sg.B[sIdx]
-				st.Solid[gIdx] = sg.Solid[sIdx]
+				st.HData[gIdx], st.UData[gIdx], st.VData[gIdx], st.BData[gIdx], st.Solid[gIdx] = sg.GetCell(sIdx)
 			}
 		}
 	}

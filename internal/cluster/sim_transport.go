@@ -20,7 +20,8 @@ type Backend interface {
 	Mode() TransportMode
 	NodeAddresses() []string
 	Init(ctx context.Context, plan *partition.Plan, grids []*physics.SubGrid, net NetConfig) error
-	Step(ctx context.Context, step uint64, params physics.Params, net NetConfig, computeStats bool) ([]NodeStepMetrics, error)
+	Step(ctx context.Context, step uint64, params physics.Params, net NetConfig, overlapHalo bool, computeStats bool) ([]NodeStepMetrics, error)
+	StepBatch(ctx context.Context, startStep uint64, count int, params physics.Params, net NetConfig, overlapHalo bool, computeStats bool) ([]NodeStepMetrics, error)
 	GatherState(ctx context.Context) (*physics.GlobalState, error)
 	GatherRender(ctx context.Context) (eta []float32, solid []uint8, err error)
 	ApplySplash(ctx context.Context, gx, gy, radius, amplitude float64) error
@@ -28,14 +29,37 @@ type Backend interface {
 	Close() error
 }
 
-// SimTransport executes each worker node in its own goroutine with isolated SubGrid state
+type simJobKind uint8
+
+const (
+	simJobStepBatch simJobKind = iota
+	simJobSyncHalos
+)
+
+type simJob struct {
+	kind         simJobKind
+	ctx          context.Context
+	startStep    uint64
+	count        int
+	params       physics.Params
+	net          NetConfig
+	overlapHalo  bool
+	computeStats bool
+	syncTag      uint64
+	resultSlot   *NodeStepMetrics
+	errSlot      *error
+	wg           *sync.WaitGroup
+}
+
+// SimTransport executes each worker node on a persistent goroutine with isolated SubGrid state
 // and peer-to-peer halo delivery through a configurable VirtualNetwork.
 type SimTransport struct {
-	mu      sync.Mutex
-	plan    *partition.Plan
-	nodes   []*simNode
-	netCfg  NetConfig
-	syncSeq uint64
+	mu       sync.Mutex
+	plan     *partition.Plan
+	nodes    []*simNode
+	netCfg   atomic.Pointer[NetConfig]
+	syncSeq  uint64
+	workerWg sync.WaitGroup
 }
 
 type simNode struct {
@@ -44,15 +68,21 @@ type simNode struct {
 	inbox  *HaloInbox
 	rng    *rand.Rand
 	rngMu  sync.Mutex
+	jobCh  chan simJob
+	stopCh chan struct{}
 }
 
 type simPeer struct {
 	owner     *simNode
 	transport *SimTransport
+	peers     []*simNode // immutable snapshot for this partition generation
 }
 
 func NewSimTransport() *SimTransport {
-	return &SimTransport{}
+	t := &SimTransport{}
+	def := DefaultNetConfig()
+	t.netCfg.Store(&def)
+	return t
 }
 
 func (t *SimTransport) Mode() TransportMode { return TransportSimulated }
@@ -67,19 +97,26 @@ func (t *SimTransport) NodeAddresses() []string {
 	return addrs
 }
 
+func (p *simPeer) IsSyncFast() bool {
+	nc := p.transport.netCfg.Load()
+	return nc == nil || (nc.LatencyMs <= 0 && nc.JitterMs <= 0 && nc.BandwidthMBps <= 0)
+}
+
 func (p *simPeer) SendHalo(ctx context.Context, toNode int, pkt protocol.HaloPacket) error {
-	netCfg := p.transport.getNetConfig()
-	delay := computeSimulatedLinkDelay(netCfg, pkt, p.owner)
-	if delay > 0 {
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
+	nc := p.transport.netCfg.Load()
+	if nc != nil {
+		delay := computeSimulatedLinkDelay(*nc, pkt, p.owner)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
 		}
 	}
-	target := p.transport.nodes[toNode]
+	target := p.peers[toNode]
 	target.inbox.Deliver(pkt)
 	return nil
 }
@@ -100,7 +137,7 @@ func computeSimulatedLinkDelay(net NetConfig, pkt protocol.HaloPacket, rngOwner 
 		ms += j
 	}
 	if net.BandwidthMBps > 0 {
-		bytes := float64(18 + len(pkt.Floats)*8 + len(pkt.Bytes))
+		bytes := float64(pkt.WireBytes())
 		// bytes / (MB/s * 1e6) seconds -> * 1e3 ms
 		ms += (bytes / (net.BandwidthMBps * 1e6)) * 1000.0
 	}
@@ -110,25 +147,67 @@ func computeSimulatedLinkDelay(net NetConfig, pkt protocol.HaloPacket, rngOwner 
 	return time.Duration(ms * float64(time.Millisecond))
 }
 
-func (t *SimTransport) getNetConfig() NetConfig {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.netCfg
+func (t *SimTransport) closeWorkersLocked() {
+	for _, n := range t.nodes {
+		close(n.stopCh)
+	}
+	t.workerWg.Wait()
+	for _, n := range t.nodes {
+		if n.engine != nil {
+			n.engine.Close()
+		}
+	}
+	t.nodes = nil
+}
+
+func (t *SimTransport) nodeWorkerLoop(n *simNode) {
+	defer t.workerWg.Done()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case job := <-n.jobCh:
+			switch job.kind {
+			case simJobStepBatch:
+				m, err := n.engine.ExecuteBatch(job.ctx, job.startStep, job.count, job.params, job.net, job.overlapHalo, job.computeStats)
+				if err != nil {
+					*job.errSlot = err
+				} else {
+					*job.resultSlot = m
+				}
+			case simJobSyncHalos:
+				if err := n.engine.SyncInitialHalos(job.ctx, job.syncTag); err != nil {
+					*job.errSlot = err
+				}
+			}
+			job.wg.Done()
+		}
+	}
 }
 
 func (t *SimTransport) Init(ctx context.Context, plan *partition.Plan, grids []*physics.SubGrid, net NetConfig) error {
 	t.mu.Lock()
+	t.closeWorkersLocked()
+
 	t.plan = plan
-	t.netCfg = net
+	netCopy := net
+	t.netCfg.Store(&netCopy)
+
 	nodes := make([]*simNode, len(plan.Domains))
 	for i, dom := range plan.Domains {
-		sn := &simNode{
-			id:    dom.ID,
-			inbox: NewHaloInbox(),
-			rng:   rand.New(rand.NewSource(int64(dom.ID)*3571 + time.Now().UnixNano())),
+		nodes[i] = &simNode{
+			id:     dom.ID,
+			inbox:  NewHaloInbox(),
+			rng:    rand.New(rand.NewSource(int64(dom.ID)*3571 + time.Now().UnixNano())),
+			jobCh:  make(chan simJob, 1),
+			stopCh: make(chan struct{}),
 		}
-		sn.engine = NewNodeEngine(dom, grids[i], &simPeer{owner: sn, transport: t})
-		nodes[i] = sn
+	}
+	for i, dom := range plan.Domains {
+		peer := &simPeer{owner: nodes[i], transport: t, peers: nodes}
+		nodes[i].engine = NewNodeEngine(dom, grids[i], peer)
+		t.workerWg.Add(1)
+		go t.nodeWorkerLoop(nodes[i])
 	}
 	t.nodes = nodes
 	t.mu.Unlock()
@@ -137,21 +216,25 @@ func (t *SimTransport) Init(ctx context.Context, plan *partition.Plan, grids []*
 }
 
 func (t *SimTransport) syncAllHalos(ctx context.Context) error {
+	t.mu.Lock()
+	nodes := t.nodes
+	t.mu.Unlock()
+
 	tag := (uint64(1) << 63) | atomic.AddUint64(&t.syncSeq, 1)
+	errs := make([]error, len(nodes))
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(t.nodes))
-	for _, n := range t.nodes {
-		wg.Add(1)
-		go func(node *simNode) {
-			defer wg.Done()
-			if err := node.engine.SyncInitialHalos(ctx, tag); err != nil {
-				errCh <- err
-			}
-		}(n)
+	wg.Add(len(nodes))
+	for i, n := range nodes {
+		n.jobCh <- simJob{
+			kind:    simJobSyncHalos,
+			ctx:     ctx,
+			syncTag: tag,
+			errSlot: &errs[i],
+			wg:      &wg,
+		}
 	}
 	wg.Wait()
-	close(errCh)
-	for err := range errCh {
+	for _, err := range errs {
 		if err != nil {
 			return err
 		}
@@ -159,32 +242,40 @@ func (t *SimTransport) syncAllHalos(ctx context.Context) error {
 	return nil
 }
 
-func (t *SimTransport) Step(ctx context.Context, step uint64, params physics.Params, net NetConfig, computeStats bool) ([]NodeStepMetrics, error) {
+func (t *SimTransport) Step(ctx context.Context, step uint64, params physics.Params, net NetConfig, overlapHalo bool, computeStats bool) ([]NodeStepMetrics, error) {
+	return t.StepBatch(ctx, step, 1, params, net, overlapHalo, computeStats)
+}
+
+func (t *SimTransport) StepBatch(ctx context.Context, startStep uint64, count int, params physics.Params, net NetConfig, overlapHalo bool, computeStats bool) ([]NodeStepMetrics, error) {
 	t.mu.Lock()
-	t.netCfg = net
 	nodes := t.nodes
 	t.mu.Unlock()
 
+	netCopy := net
+	t.netCfg.Store(&netCopy)
+
 	results := make([]NodeStepMetrics, len(nodes))
-	errCh := make(chan error, len(nodes))
+	errs := make([]error, len(nodes))
 	var wg sync.WaitGroup
+	wg.Add(len(nodes))
 
 	for i, n := range nodes {
-		wg.Add(1)
-		go func(idx int, node *simNode) {
-			defer wg.Done()
-			m, err := node.engine.ExecuteStep(ctx, step, params, net, computeStats)
-			if err != nil {
-				errCh <- err
-				return
-			}
-			results[idx] = m
-		}(i, n)
+		n.jobCh <- simJob{
+			kind:         simJobStepBatch,
+			ctx:          ctx,
+			startStep:    startStep,
+			count:        count,
+			params:       params,
+			net:          net,
+			overlapHalo:  overlapHalo,
+			computeStats: computeStats,
+			resultSlot:   &results[i],
+			errSlot:      &errs[i],
+			wg:           &wg,
+		}
 	}
-
 	wg.Wait()
-	close(errCh)
-	for err := range errCh {
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
@@ -222,6 +313,19 @@ func (t *SimTransport) GatherRender(ctx context.Context) ([]float32, []uint8, er
 			defer wg.Done()
 			dom := node.engine.Domain
 			g := node.engine.Grid
+			if g.IsFloat32() {
+				for y := 0; y < dom.Rect.H; y++ {
+					gRow := (dom.Rect.Y0 + y) * plan.GlobalW
+					sRow := (y + 1) * g.Stride
+					for x := 0; x < dom.Rect.W; x++ {
+						sIdx := sRow + x + 1
+						gIdx := gRow + dom.Rect.X0 + x
+						eta[gIdx] = g.HField32[sIdx] + g.B32[sIdx]
+						solid[gIdx] = g.Solid[sIdx]
+					}
+				}
+				return
+			}
 			for y := 0; y < dom.Rect.H; y++ {
 				gRow := (dom.Rect.Y0 + y) * plan.GlobalW
 				sRow := (y + 1) * g.Stride
@@ -262,7 +366,7 @@ func (t *SimTransport) PaintObstacle(ctx context.Context, gx, gy, radius float64
 
 func (t *SimTransport) Close() error {
 	t.mu.Lock()
-	t.nodes = nil
+	t.closeWorkersLocked()
 	t.mu.Unlock()
 	return nil
 }

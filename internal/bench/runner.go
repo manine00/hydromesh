@@ -22,6 +22,8 @@ const (
 	SuitePartition SuiteType = "partition" // Compare 2D Grid vs 1D Strips halo communication
 	SuiteLatency   SuiteType = "latency"   // Sweep simulated network latency at fixed N
 	SuiteTransport SuiteType = "transport" // Compare Simulated in-process vs Real TCP OS processes
+	SuiteOverlap   SuiteType = "overlap"   // Compare Blocking vs Non-Blocking Overlapped Halos across latencies
+	SuitePrecision SuiteType = "precision" // Compare float64 vs float32 precision across node counts
 )
 
 // Config configures a benchmark run.
@@ -36,6 +38,9 @@ type Config struct {
 	Partition       partition.Strategy    `json:"partition"`
 	Transport       cluster.TransportMode `json:"transport"`
 	Preset          physics.PresetName    `json:"preset"`
+	Precision       physics.Precision     `json:"precision"`
+	OverlapHalo     bool                  `json:"overlapHalo"`
+	BatchSize       int                   `json:"batchSize"`
 	Net             cluster.NetConfig     `json:"net"`
 	WorkerBinary    string                `json:"-"`
 	ExternalWorkers []string              `json:"externalWorkers,omitempty"`
@@ -74,6 +79,9 @@ func DefaultConfig(suite SuiteType) Config {
 		Partition:   partition.StrategyGrid2D,
 		Transport:   cluster.TransportSimulated,
 		Preset:      physics.PresetDamBreak,
+		Precision:   physics.PrecisionF64,
+		OverlapHalo: true,
+		BatchSize:   1,
 		Net:         cluster.DefaultNetConfig(),
 	}
 }
@@ -89,6 +97,9 @@ type Point struct {
 	TotalCells    int                   `json:"totalCells"`
 	Partition     partition.Strategy    `json:"partition"`
 	Transport     cluster.TransportMode `json:"transport"`
+	Precision     physics.Precision     `json:"precision"`
+	OverlapHalo   bool                  `json:"overlapHalo"`
+	BatchSize     int                   `json:"batchSize"`
 	LatencyMs     float64               `json:"latencyMs"`
 	Steps         int                   `json:"steps"`
 	TotalWallMs   float64               `json:"totalWallMs"`
@@ -122,13 +133,16 @@ type Report struct {
 type ProgressFunc func(done, total int, pt Point)
 
 type benchCase struct {
-	label     string
-	nodes     int
-	gridW     int
-	gridH     int
-	partition partition.Strategy
-	transport cluster.TransportMode
-	net       cluster.NetConfig
+	label       string
+	nodes       int
+	gridW       int
+	gridH       int
+	partition   partition.Strategy
+	transport   cluster.TransportMode
+	precision   physics.Precision
+	overlapHalo bool
+	batchSize   int
+	net         cluster.NetConfig
 }
 
 // Run executes the configured benchmark suite and computes speedup & efficiency metrics.
@@ -156,6 +170,10 @@ func Run(ctx context.Context, cfg Config, onProgress ProgressFunc) (*Report, err
 	}
 	if cfg.Transport == "" {
 		cfg.Transport = cluster.TransportSimulated
+	}
+	cfg.Precision = physics.NormalizePrecision(cfg.Precision)
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = 1
 	}
 
 	cases := buildCases(cfg)
@@ -200,13 +218,16 @@ func buildCases(cfg Config) []benchCase {
 			gw := int(math.Round(float64(cfg.GridW) * scale))
 			gh := int(math.Round(float64(cfg.GridH) * scale))
 			cases = append(cases, benchCase{
-				label:     fmt.Sprintf("N=%d (%dx%d)", n, gw, gh),
-				nodes:     n,
-				gridW:     gw,
-				gridH:     gh,
-				partition: cfg.Partition,
-				transport: cfg.Transport,
-				net:       cfg.Net,
+				label:       fmt.Sprintf("N=%d (%dx%d)", n, gw, gh),
+				nodes:       n,
+				gridW:       gw,
+				gridH:       gh,
+				partition:   cfg.Partition,
+				transport:   cfg.Transport,
+				precision:   cfg.Precision,
+				overlapHalo: cfg.OverlapHalo,
+				batchSize:   cfg.BatchSize,
+				net:         cfg.Net,
 			})
 		}
 
@@ -214,13 +235,16 @@ func buildCases(cfg Config) []benchCase {
 		for _, strat := range []partition.Strategy{partition.StrategyGrid2D, partition.StrategyStrips1D} {
 			for _, n := range cfg.NodeCounts {
 				cases = append(cases, benchCase{
-					label:     fmt.Sprintf("%s N=%d", strat, n),
-					nodes:     n,
-					gridW:     cfg.GridW,
-					gridH:     cfg.GridH,
-					partition: strat,
-					transport: cfg.Transport,
-					net:       cfg.Net,
+					label:       fmt.Sprintf("%s N=%d", strat, n),
+					nodes:       n,
+					gridW:       cfg.GridW,
+					gridH:       cfg.GridH,
+					partition:   strat,
+					transport:   cfg.Transport,
+					precision:   cfg.Precision,
+					overlapHalo: cfg.OverlapHalo,
+					batchSize:   cfg.BatchSize,
+					net:         cfg.Net,
 				})
 			}
 		}
@@ -238,27 +262,83 @@ func buildCases(cfg Config) []benchCase {
 			netCfg := cfg.Net
 			netCfg.LatencyMs = lat
 			cases = append(cases, benchCase{
-				label:     fmt.Sprintf("N=%d lat=%.2fms", n, lat),
-				nodes:     n,
-				gridW:     cfg.GridW,
-				gridH:     cfg.GridH,
-				partition: cfg.Partition,
-				transport: cfg.Transport,
-				net:       netCfg,
+				label:       fmt.Sprintf("N=%d lat=%.2fms", n, lat),
+				nodes:       n,
+				gridW:       cfg.GridW,
+				gridH:       cfg.GridH,
+				partition:   cfg.Partition,
+				transport:   cfg.Transport,
+				precision:   cfg.Precision,
+				overlapHalo: cfg.OverlapHalo,
+				batchSize:   cfg.BatchSize,
+				net:         netCfg,
 			})
+		}
+
+	case SuiteOverlap:
+		latencies := cfg.LatenciesMs
+		if len(latencies) == 0 {
+			latencies = []float64{0, 0.5, 1.0, 2.0, 4.0}
+		}
+		n := cfg.NodeCounts[len(cfg.NodeCounts)-1]
+		if n < 2 {
+			n = 4
+		}
+		for _, ov := range []bool{false, true} {
+			tag := "block"
+			if ov {
+				tag = "ovlp"
+			}
+			for _, lat := range latencies {
+				netCfg := cfg.Net
+				netCfg.LatencyMs = lat
+				cases = append(cases, benchCase{
+					label:       fmt.Sprintf("%s %.2fms", tag, lat),
+					nodes:       n,
+					gridW:       cfg.GridW,
+					gridH:       cfg.GridH,
+					partition:   cfg.Partition,
+					transport:   cfg.Transport,
+					precision:   cfg.Precision,
+					overlapHalo: ov,
+					batchSize:   cfg.BatchSize,
+					net:         netCfg,
+				})
+			}
+		}
+
+	case SuitePrecision:
+		for _, prec := range []physics.Precision{physics.PrecisionF64, physics.PrecisionF32} {
+			for _, n := range cfg.NodeCounts {
+				cases = append(cases, benchCase{
+					label:       fmt.Sprintf("%s N=%d", prec, n),
+					nodes:       n,
+					gridW:       cfg.GridW,
+					gridH:       cfg.GridH,
+					partition:   cfg.Partition,
+					transport:   cfg.Transport,
+					precision:   prec,
+					overlapHalo: cfg.OverlapHalo,
+					batchSize:   cfg.BatchSize,
+					net:         cfg.Net,
+				})
+			}
 		}
 
 	case SuiteTransport:
 		for _, tr := range []cluster.TransportMode{cluster.TransportSimulated, cluster.TransportTCP} {
 			for _, n := range cfg.NodeCounts {
 				cases = append(cases, benchCase{
-					label:     fmt.Sprintf("%s N=%d", tr, n),
-					nodes:     n,
-					gridW:     cfg.GridW,
-					gridH:     cfg.GridH,
-					partition: cfg.Partition,
-					transport: tr,
-					net:       cfg.Net,
+					label:       fmt.Sprintf("%s N=%d", tr, n),
+					nodes:       n,
+					gridW:       cfg.GridW,
+					gridH:       cfg.GridH,
+					partition:   cfg.Partition,
+					transport:   tr,
+					precision:   cfg.Precision,
+					overlapHalo: cfg.OverlapHalo,
+					batchSize:   cfg.BatchSize,
+					net:         cfg.Net,
 				})
 			}
 		}
@@ -266,13 +346,16 @@ func buildCases(cfg Config) []benchCase {
 	default: // SuiteStrong
 		for _, n := range cfg.NodeCounts {
 			cases = append(cases, benchCase{
-				label:     fmt.Sprintf("N=%d", n),
-				nodes:     n,
-				gridW:     cfg.GridW,
-				gridH:     cfg.GridH,
-				partition: cfg.Partition,
-				transport: cfg.Transport,
-				net:       cfg.Net,
+				label:       fmt.Sprintf("N=%d", n),
+				nodes:       n,
+				gridW:       cfg.GridW,
+				gridH:       cfg.GridH,
+				partition:   cfg.Partition,
+				transport:   cfg.Transport,
+				precision:   cfg.Precision,
+				overlapHalo: cfg.OverlapHalo,
+				batchSize:   cfg.BatchSize,
+				net:         cfg.Net,
 			})
 		}
 	}
@@ -288,6 +371,9 @@ func runSingleCase(ctx context.Context, cfg Config, bc benchCase) (Point, error)
 		Partition:       bc.partition,
 		Transport:       bc.transport,
 		Preset:          cfg.Preset,
+		Precision:       bc.precision,
+		OverlapHalo:     bc.overlapHalo,
+		BatchSize:       bc.batchSize,
 		Params:          physics.DefaultParams(),
 		Net:             bc.net,
 		WorkerBinary:    cfg.WorkerBinary,
@@ -300,29 +386,43 @@ func runSingleCase(ctx context.Context, cfg Config, bc benchCase) (Point, error)
 	}
 	defer coord.Close()
 
-	// Warmup steps to populate caches, JIT/CPU frequency boost, and TCP connections
-	for i := 0; i < cfg.WarmupSteps; i++ {
-		if _, err := coord.Step(ctx, false); err != nil {
+	batchSize := bc.batchSize
+	if batchSize <= 0 {
+		batchSize = 1
+	}
+
+	// Warmup steps to populate caches, CPU frequency boost, and persistent TCP connections
+	if cfg.WarmupSteps > 0 {
+		if _, err := coord.StepBatch(ctx, cfg.WarmupSteps, false); err != nil {
 			return Point{}, err
 		}
 	}
 
-	stepWallMs := make([]float64, cfg.Steps)
+	stepWallMs := make([]float64, 0, cfg.Steps)
 	var sumCompNs, sumCommNs, sumSyncNs, sumHaloBytes int64
 	var sumImbalance float64
 
 	tStart := time.Now()
-	for i := 0; i < cfg.Steps; i++ {
-		tel, err := coord.Step(ctx, false)
+	remaining := cfg.Steps
+	for remaining > 0 {
+		chunk := batchSize
+		if chunk > remaining {
+			chunk = remaining
+		}
+		tel, err := coord.StepBatch(ctx, chunk, false)
 		if err != nil {
 			return Point{}, err
 		}
-		stepWallMs[i] = float64(tel.WallNs) / 1e6
-		sumCompNs += tel.AvgComputeNs
-		sumCommNs += tel.AvgCommNs
-		sumSyncNs += tel.SyncOverheadNs
-		sumHaloBytes += tel.TotalHaloBytes
-		sumImbalance += tel.LoadImbalance
+		perStepMs := float64(tel.WallNs) / 1e6
+		for k := 0; k < chunk; k++ {
+			stepWallMs = append(stepWallMs, perStepMs)
+		}
+		sumCompNs += tel.AvgComputeNs * int64(chunk)
+		sumCommNs += tel.AvgCommNs * int64(chunk)
+		sumSyncNs += tel.SyncOverheadNs * int64(chunk)
+		sumHaloBytes += tel.TotalHaloBytes * int64(chunk)
+		sumImbalance += tel.LoadImbalance * float64(chunk)
+		remaining -= chunk
 	}
 	totalWallMs := float64(time.Since(tStart).Nanoseconds()) / 1e6
 
@@ -355,6 +455,9 @@ func runSingleCase(ctx context.Context, cfg Config, bc benchCase) (Point, error)
 		TotalCells:    totalCells,
 		Partition:     bc.partition,
 		Transport:     bc.transport,
+		Precision:     bc.precision,
+		OverlapHalo:   bc.overlapHalo,
+		BatchSize:     batchSize,
 		LatencyMs:     bc.net.LatencyMs,
 		Steps:         cfg.Steps,
 		TotalWallMs:   totalWallMs,
@@ -415,6 +518,38 @@ func computeScalingMetrics(suite SuiteType, points []Point) {
 		for i := range points {
 			if points[i].AvgStepMs > 0 {
 				points[i].Speedup = baseMs / points[i].AvgStepMs
+				points[i].Efficiency = points[i].Speedup
+			}
+		}
+
+	case SuiteOverlap:
+		// Speedup of each overlapped point vs. the blocking point at the exact same latency
+		baseByLat := make(map[float64]float64)
+		for _, p := range points {
+			if !p.OverlapHalo {
+				baseByLat[p.LatencyMs] = p.AvgStepMs
+			}
+		}
+		for i := range points {
+			base := baseByLat[points[i].LatencyMs]
+			if base > 0 && points[i].AvgStepMs > 0 {
+				points[i].Speedup = base / points[i].AvgStepMs
+				points[i].Efficiency = points[i].Speedup
+			}
+		}
+
+	case SuitePrecision:
+		// Speedup of each point vs. f64 at the same node count N
+		baseByN := make(map[int]float64)
+		for _, p := range points {
+			if p.Precision == physics.PrecisionF64 {
+				baseByN[p.NodeCount] = p.AvgStepMs
+			}
+		}
+		for i := range points {
+			base := baseByN[points[i].NodeCount]
+			if base > 0 && points[i].AvgStepMs > 0 {
+				points[i].Speedup = base / points[i].AvgStepMs
 				points[i].Efficiency = points[i].Speedup
 			}
 		}

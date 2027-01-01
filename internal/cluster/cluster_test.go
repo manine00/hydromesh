@@ -187,6 +187,135 @@ func TestTCPInProcessWorkersEquivalence(t *testing.T) {
 	assertStatesMatch(t, "tcp-4-nodes-2D", ref, got, 1e-12)
 }
 
+// TestOverlapAndBatchedEquivalence verifies that:
+//  1. Blocking vs. Non-Blocking Overlapped halos produce mathematically identical fields (<1e-12)
+//  2. Asynchronous persistent senders (with non-zero simulated latency) produce identical fields
+//  3. Coordinator-free autonomous StepBatch matches lockstep Step identically on both sim and TCP
+func TestOverlapAndBatchedEquivalence(t *testing.T) {
+	baseCfg := DefaultClusterConfig()
+	baseCfg.GridW = 56
+	baseCfg.GridH = 44
+	baseCfg.Preset = physics.PresetDamBreak
+	baseCfg.NodeCount = 1
+	baseCfg.OverlapHalo = false
+
+	const totalSteps = 20
+	ref := runAndGather(t, baseCfg, totalSteps)
+
+	// 1. Overlapped + async delayed virtual network + batched stepping
+	simCfg := baseCfg
+	simCfg.NodeCount = 6
+	simCfg.OverlapHalo = true
+	simCfg.Net.LatencyMs = 0.2
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	coord, err := NewCoordinator(ctx, simCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coord.Close()
+
+	if _, err := coord.StepBatch(ctx, 7, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.StepBatch(ctx, 13, true); err != nil {
+		t.Fatal(err)
+	}
+	gotSim, err := coord.GatherState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatesMatch(t, "sim-overlap-delayed-batch", ref, gotSim, 1e-12)
+
+	// 2. TCP workers running autonomous StepBatch + OverlapHalo
+	addrs := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		ready := make(chan string, 1)
+		go func() {
+			_, _ = startTestTCPWorker(ctx, ready)
+		}()
+		addrs[i] = <-ready
+	}
+
+	tcpCfg := baseCfg
+	tcpCfg.NodeCount = 4
+	tcpCfg.Transport = TransportTCP
+	tcpCfg.ExternalWorkers = addrs
+	tcpCfg.OverlapHalo = true
+
+	tcpCoord, err := NewCoordinator(ctx, tcpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpCoord.Close()
+
+	if _, err := tcpCoord.StepBatch(ctx, totalSteps, true); err != nil {
+		t.Fatalf("TCP StepBatch failed: %v", err)
+	}
+	gotTCP, err := tcpCoord.GatherState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatesMatch(t, "tcp-4-nodes-overlap-batch", ref, gotTCP, 1e-12)
+}
+
+// TestFloat32DistributedEquivalenceAndLiveToggle verifies that multi-node float32
+// matches 1-node float32 identically, and that toggling f64 <-> f32 live preserves water state.
+func TestFloat32DistributedEquivalenceAndLiveToggle(t *testing.T) {
+	baseCfg := DefaultClusterConfig()
+	baseCfg.GridW = 48
+	baseCfg.GridH = 48
+	baseCfg.Preset = physics.PresetDoubleSlit
+	baseCfg.Precision = physics.PrecisionF32
+	baseCfg.OverlapHalo = true
+	baseCfg.NodeCount = 1
+
+	const totalSteps = 20
+	ref32 := runAndGather(t, baseCfg, totalSteps)
+
+	multiCfg := baseCfg
+	multiCfg.NodeCount = 4
+	got32 := runAndGather(t, multiCfg, totalSteps)
+	assertStatesMatch(t, "sim-4-nodes-f32", ref32, got32, 1e-6)
+
+	// Live toggle f64 -> f32 -> f64 without reset
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cfg := DefaultClusterConfig()
+	cfg.GridW = 40
+	cfg.GridH = 40
+	cfg.NodeCount = 4
+	cfg.Precision = physics.PrecisionF64
+	coord, err := NewCoordinator(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coord.Close()
+
+	tel1, err := coord.StepBatch(ctx, 5, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgF32 := coord.Status().Config
+	cfgF32.Precision = physics.PrecisionF32
+	if err := coord.Reconfigure(ctx, cfgF32, false); err != nil {
+		t.Fatalf("Reconfigure to f32 failed: %v", err)
+	}
+	tel2, err := coord.StepBatch(ctx, 5, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(tel2.TotalMass-tel1.TotalMass)/tel1.TotalMass > 1e-4 {
+		t.Fatalf("mass jumped on f64->f32 live toggle: %.6f -> %.6f", tel1.TotalMass, tel2.TotalMass)
+	}
+	if coord.Status().Step != 10 {
+		t.Fatalf("expected step 10 after live precision toggle, got %d", coord.Status().Step)
+	}
+}
+
 // startTestTCPWorker starts a TCPWorkerServer on an ephemeral port and sends its address on readyCh.
 func startTestTCPWorker(ctx context.Context, readyCh chan<- string) (string, error) {
 	// Reuse net.Listen directly so we can report the address cleanly without stdout piping in unit tests

@@ -74,6 +74,8 @@ func runServe(args []string) error {
 	partStr := fs.String("partition", "2d", "Partitioning strategy: 2d | 1d")
 	transStr := fs.String("transport", "sim", "Node transport mode: sim | tcp")
 	presetStr := fs.String("preset", "dambreak", "Initial water preset: dambreak | ripple | doubleslit | twindrop | coastal")
+	precStr := fs.String("precision", "f64", "Floating-point precision: f64 | f32")
+	overlap := fs.Bool("overlap", true, "Overlap interior physics compute with non-blocking halo exchange")
 	latency := fs.Float64("latency", 0, "Simulated one-way network latency in ms")
 	workersStr := fs.String("workers", "", "Comma-separated external TCP worker addresses (host:port)")
 	_ = fs.Parse(args)
@@ -92,6 +94,8 @@ func runServe(args []string) error {
 	cfg.Partition = partition.Strategy(*partStr)
 	cfg.Transport = cluster.TransportMode(*transStr)
 	cfg.Preset = physics.PresetName(*presetStr)
+	cfg.Precision = physics.NormalizePrecision(physics.Precision(*precStr))
+	cfg.OverlapHalo = *overlap
 	cfg.Net.LatencyMs = *latency
 	cfg.WorkerBinary = exePath
 	cfg.ExternalWorkers = extWorkers
@@ -114,15 +118,18 @@ func runServe(args []string) error {
 
 func runBench(args []string) error {
 	fs := flag.NewFlagSet("bench", flag.ExitOnError)
-	suiteStr := fs.String("suite", "strong", "Benchmark suite: strong | weak | partition | latency | transport")
+	suiteStr := fs.String("suite", "strong", "Benchmark suite: strong | weak | partition | latency | transport | overlap | precision")
 	gridStr := fs.String("grid", "512x512", "Grid size WxH (base per-node grid for weak scaling)")
 	nodesStr := fs.String("nodes", "1,2,4,6,8", "Comma-separated node counts")
-	latStr := fs.String("latencies", "0,0.25,0.5,1,2,4", "Comma-separated simulated latencies (ms) for latency suite")
+	latStr := fs.String("latencies", "0,0.25,0.5,1,2,4", "Comma-separated simulated latencies (ms) for latency/overlap suites")
 	steps := fs.Int("steps", 60, "Measured timesteps per configuration")
 	warmup := fs.Int("warmup", 8, "Warmup timesteps per configuration")
 	partStr := fs.String("partition", "2d", "Partitioning strategy: 2d | 1d")
 	transStr := fs.String("transport", "sim", "Transport mode: sim | tcp")
 	presetStr := fs.String("preset", "dambreak", "Initial scenario preset")
+	precStr := fs.String("precision", "f64", "Floating-point precision: f64 | f32")
+	overlap := fs.Bool("overlap", true, "Overlap interior physics compute with non-blocking halo exchange")
+	batchSize := fs.Int("batch", 1, "Autonomous steps per coordinator RPC (1 = lockstep, >1 = coordinator-free batch)")
 	latency := fs.Float64("latency", 0, "Base simulated network latency in ms")
 	workersStr := fs.String("workers", "", "Optional comma-separated external TCP worker addresses")
 	jsonOut := fs.String("json", "", "Write JSON report to path")
@@ -155,6 +162,9 @@ func runBench(args []string) error {
 		Partition:       partition.Strategy(*partStr),
 		Transport:       cluster.TransportMode(*transStr),
 		Preset:          physics.PresetName(*presetStr),
+		Precision:       physics.NormalizePrecision(physics.Precision(*precStr)),
+		OverlapHalo:     *overlap,
+		BatchSize:       *batchSize,
 		Net:             cluster.NetConfig{LatencyMs: *latency, StragglerNode: -1, StragglerFactor: 1.0},
 		WorkerBinary:    exePath,
 		ExternalWorkers: splitNonEmpty(*workersStr),

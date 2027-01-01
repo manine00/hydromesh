@@ -86,11 +86,8 @@ func (s *Server) StartLoop(ctx context.Context) {
 			}
 
 			t0 := time.Now()
-			for i := 0; i < steps; i++ {
-				if _, err := s.coord.Step(ctx, i == steps-1); err != nil {
-					time.Sleep(50 * time.Millisecond)
-					break
-				}
+			if _, err := s.coord.StepBatch(ctx, steps, true); err != nil {
+				time.Sleep(50 * time.Millisecond)
 			}
 
 			if fps > 0 {
@@ -286,13 +283,16 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		GridW     int                   `json:"gridW"`
-		GridH     int                   `json:"gridH"`
-		NodeCount int                   `json:"nodeCount"`
-		Partition partition.Strategy    `json:"partition"`
-		Transport cluster.TransportMode `json:"transport"`
-		Preset    physics.PresetName    `json:"preset"`
-		Reset     bool                  `json:"reset"`
+		GridW       int                   `json:"gridW"`
+		GridH       int                   `json:"gridH"`
+		NodeCount   int                   `json:"nodeCount"`
+		Partition   partition.Strategy    `json:"partition"`
+		Transport   cluster.TransportMode `json:"transport"`
+		Preset      physics.PresetName    `json:"preset"`
+		Precision   physics.Precision     `json:"precision"`
+		OverlapHalo *bool                 `json:"overlapHalo"`
+		BatchSize   int                   `json:"batchSize"`
+		Reset       bool                  `json:"reset"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -318,6 +318,15 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Preset != "" {
 		next.Preset = req.Preset
+	}
+	if req.Precision != "" {
+		next.Precision = physics.NormalizePrecision(req.Precision)
+	}
+	if req.OverlapHalo != nil {
+		next.OverlapHalo = *req.OverlapHalo
+	}
+	if req.BatchSize > 0 {
+		next.BatchSize = req.BatchSize
 	}
 	next.WorkerBinary = s.workerBinary
 	next.ExternalWorkers = s.extWorkers
@@ -419,10 +428,19 @@ func (s *Server) handleBenchStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	var req bench.Config
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var raw struct {
+		bench.Config
+		OverlapHaloPtr *bool `json:"overlapHalo"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	req := raw.Config
+	if raw.OverlapHaloPtr != nil {
+		req.OverlapHalo = *raw.OverlapHaloPtr
+	} else {
+		req.OverlapHalo = true
 	}
 	if req.Suite == "" {
 		req.Suite = bench.SuiteStrong
@@ -448,6 +466,10 @@ func (s *Server) handleBenchStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Transport == "" {
 		req.Transport = def.Transport
+	}
+	req.Precision = physics.NormalizePrecision(req.Precision)
+	if req.BatchSize <= 0 {
+		req.BatchSize = def.BatchSize
 	}
 	req.WorkerBinary = s.workerBinary
 	req.ExternalWorkers = s.extWorkers

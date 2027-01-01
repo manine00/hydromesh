@@ -50,6 +50,10 @@ func NewCoordinator(ctx context.Context, cfg ClusterConfig) (*Coordinator, error
 }
 
 func (c *Coordinator) initWithStateLocked(ctx context.Context, cfg ClusterConfig, st *physics.GlobalState) error {
+	cfg.Precision = physics.NormalizePrecision(cfg.Precision)
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = 1
+	}
 	plan, err := partition.Build(cfg.GridW, cfg.GridH, cfg.NodeCount, cfg.Partition)
 	if err != nil {
 		return err
@@ -69,7 +73,7 @@ func (c *Coordinator) initWithStateLocked(ctx context.Context, cfg ClusterConfig
 		}
 	}
 
-	grids := plan.Scatter(st)
+	grids := plan.ScatterWithPrecision(st, cfg.Precision)
 	if err := c.backend.Init(ctx, plan, grids, cfg.Net); err != nil {
 		return err
 	}
@@ -80,19 +84,44 @@ func (c *Coordinator) initWithStateLocked(ctx context.Context, cfg ClusterConfig
 
 // Step advances the entire distributed simulation by 1 timestep and records cluster telemetry.
 func (c *Coordinator) Step(ctx context.Context, computeStats bool) (StepTelemetry, error) {
+	return c.StepBatch(ctx, 1, computeStats)
+}
+
+// StepBatch advances the distributed simulation by `count` autonomous timesteps in a single
+// coordinator dispatch, returning telemetry normalized per timestep.
+func (c *Coordinator) StepBatch(ctx context.Context, count int, computeStats bool) (StepTelemetry, error) {
+	if count <= 0 {
+		count = 1
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.step++
-	curStep := c.step
+	startStep := c.step + 1
 	t0 := time.Now()
-	nodeMetrics, err := c.backend.Step(ctx, curStep, c.cfg.Params, c.cfg.Net, computeStats)
+	nodeMetrics, err := c.backend.StepBatch(ctx, startStep, count, c.cfg.Params, c.cfg.Net, c.cfg.OverlapHalo, computeStats)
 	wallNs := time.Since(t0).Nanoseconds()
 	if err != nil {
 		return StepTelemetry{}, err
 	}
+	c.step += uint64(count)
 
-	tel := aggregateTelemetry(curStep, wallNs, c.cfg.GridW*c.cfg.GridH, nodeMetrics)
+	// Normalize aggregate batch metrics to per-step averages so HUD & benchmarks remain directly comparable.
+	perStepNodes := nodeMetrics
+	if count > 1 {
+		perStepNodes = make([]NodeStepMetrics, len(nodeMetrics))
+		div := int64(count)
+		for i, m := range nodeMetrics {
+			m.ComputeNs /= div
+			m.CommNs /= div
+			m.TotalNs /= div
+			m.HaloBytesSent /= div
+			m.HaloMsgsSent /= count
+			perStepNodes[i] = m
+		}
+		wallNs /= div
+	}
+
+	tel := aggregateTelemetry(c.step, wallNs, c.cfg.GridW*c.cfg.GridH, perStepNodes)
 	if len(c.history) >= c.maxHistory {
 		copy(c.history, c.history[1:])
 		c.history[len(c.history)-1] = tel
@@ -155,6 +184,13 @@ func (c *Coordinator) Reconfigure(ctx context.Context, next ClusterConfig, reset
 	if next.Preset == "" {
 		next.Preset = c.cfg.Preset
 	}
+	if next.Precision == "" {
+		next.Precision = c.cfg.Precision
+	}
+	next.Precision = physics.NormalizePrecision(next.Precision)
+	if next.BatchSize <= 0 {
+		next.BatchSize = c.cfg.BatchSize
+	}
 	if next.Params.Dt <= 0 {
 		next.Params = c.cfg.Params
 	}
@@ -166,12 +202,17 @@ func (c *Coordinator) Reconfigure(ctx context.Context, next ClusterConfig, reset
 	}
 
 	gridChanged := next.GridW != c.cfg.GridW || next.GridH != c.cfg.GridH
-	topologyChanged := next.NodeCount != c.cfg.NodeCount || next.Partition != c.cfg.Partition || next.Transport != c.cfg.Transport
+	topologyChanged := next.NodeCount != c.cfg.NodeCount ||
+		next.Partition != c.cfg.Partition ||
+		next.Transport != c.cfg.Transport ||
+		next.Precision != c.cfg.Precision
 
-	// Fast path: only physics/net parameters changed — no repartition needed!
+	// Fast path: only physics/net/overlap/batch options changed — no repartition needed!
 	if !resetState && !gridChanged && !topologyChanged {
 		c.cfg.Params = next.Params
 		c.cfg.Net = next.Net
+		c.cfg.OverlapHalo = next.OverlapHalo
+		c.cfg.BatchSize = next.BatchSize
 		return nil
 	}
 

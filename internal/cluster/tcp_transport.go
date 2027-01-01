@@ -26,14 +26,17 @@ import (
 type wireInitReq struct {
 	Domain        partition.Subdomain `json:"domain"`
 	NeighborAddrs [4]string           `json:"neighborAddrs"`
+	Precision     physics.Precision   `json:"precision"`
 	Net           NetConfig           `json:"net"`
-	// Binary grid arrays encoded as base64? No — we append them right after JSON with a 4-byte length prefix!
+	// Binary grid arrays are appended right after JSON with a 4-byte length prefix.
 }
 
 type wireStepReq struct {
 	Step         uint64         `json:"step"`
+	Count        int            `json:"count"`
 	Params       physics.Params `json:"params"`
 	Net          NetConfig      `json:"net"`
+	OverlapHalo  bool           `json:"overlapHalo"`
 	ComputeStats bool           `json:"computeStats"`
 }
 
@@ -150,6 +153,13 @@ func (s *TCPWorkerServer) stop() {
 		close(s.shutdownCh)
 		_ = s.listener.Close()
 		s.closePeerConns()
+		s.mu.Lock()
+		old := s.engine
+		s.engine = nil
+		s.mu.Unlock()
+		if old != nil {
+			old.Close()
+		}
 	})
 }
 
@@ -190,7 +200,7 @@ func (s *TCPWorkerServer) SendHalo(ctx context.Context, toNode int, pkt protocol
 			s.rngMu.Unlock()
 		}
 		if netCfg.BandwidthMBps > 0 {
-			bytes := float64(18 + len(pkt.Floats)*8 + len(pkt.Bytes))
+			bytes := float64(pkt.WireBytes())
 			ms += (bytes / (netCfg.BandwidthMBps * 1e6)) * 1000.0
 		}
 		if ms > 0 {
@@ -313,12 +323,15 @@ func (s *TCPWorkerServer) handleConn(conn net.Conn) {
 			}
 			_ = bw.Flush()
 
-		case protocol.MsgStep:
+		case protocol.MsgStep, protocol.MsgStepBatch:
 			var req wireStepReq
 			if err := json.Unmarshal(payload, &req); err != nil {
 				_ = protocol.WriteFrame(bw, protocol.MsgError, []byte(err.Error()))
 				_ = bw.Flush()
 				continue
+			}
+			if req.Count <= 0 {
+				req.Count = 1
 			}
 			s.mu.Lock()
 			s.netCfg = req.Net
@@ -329,11 +342,15 @@ func (s *TCPWorkerServer) handleConn(conn net.Conn) {
 				_ = bw.Flush()
 				continue
 			}
-			metrics, err := eng.ExecuteStep(context.Background(), req.Step, req.Params, req.Net, req.ComputeStats)
+			metrics, err := eng.ExecuteBatch(context.Background(), req.Step, req.Count, req.Params, req.Net, req.OverlapHalo, req.ComputeStats)
 			if err != nil {
 				_ = protocol.WriteFrame(bw, protocol.MsgError, []byte(err.Error()))
 			} else {
-				_ = protocol.WriteJSON(bw, protocol.MsgStepDone, metrics)
+				respTyp := protocol.MsgStepDone
+				if typ == protocol.MsgStepBatch {
+					respTyp = protocol.MsgStepBatchDone
+				}
+				_ = protocol.WriteJSON(bw, respTyp, metrics)
 			}
 			_ = bw.Flush()
 
@@ -344,7 +361,7 @@ func (s *TCPWorkerServer) handleConn(conn net.Conn) {
 			if eng == nil {
 				_ = protocol.WriteFrame(bw, protocol.MsgError, []byte("worker not initialized"))
 			} else {
-				data := packSubGridBinary(eng.Grid)
+				data := eng.Grid.PackBinary()
 				_ = protocol.WriteFrame(bw, protocol.MsgSnapshotResp, data)
 			}
 			_ = bw.Flush()
@@ -417,76 +434,23 @@ func (s *TCPWorkerServer) handleInit(payload []byte) error {
 	if err := json.Unmarshal(payload[4:4+metaLen], &meta); err != nil {
 		return err
 	}
-	sg, err := unpackSubGridBinary(meta.Domain.Rect.W, meta.Domain.Rect.H, meta.Domain.Edges, payload[4+metaLen:])
+	sg, err := physics.UnpackSubGridBinary(meta.Domain.Rect.W, meta.Domain.Rect.H, meta.Domain.Edges, meta.Precision, payload[4+metaLen:])
 	if err != nil {
 		return err
 	}
 
 	s.closePeerConns()
 	s.mu.Lock()
+	old := s.engine
 	s.inbox.Reset()
 	s.neighborAddrs = meta.NeighborAddrs
 	s.netCfg = meta.Net
 	s.engine = NewNodeEngine(meta.Domain, sg, s)
 	s.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	return nil
-}
-
-// packSubGridBinary packs interior (H, U, V, B as float64 + Solid as uint8) compactly.
-func packSubGridBinary(g *physics.SubGrid) []byte {
-	n := g.W * g.H
-	// 4 float64 arrays + 1 uint8 array
-	buf := make([]byte, n*4*8+n)
-	offH := 0
-	offU := n * 8
-	offV := n * 16
-	offB := n * 24
-	offS := n * 32
-	idxOut := 0
-	for y := 1; y <= g.H; y++ {
-		row := y * g.Stride
-		for x := 1; x <= g.W; x++ {
-			idx := row + x
-			binary.LittleEndian.PutUint64(buf[offH+idxOut*8:], math.Float64bits(g.HField[idx]))
-			binary.LittleEndian.PutUint64(buf[offU+idxOut*8:], math.Float64bits(g.U[idx]))
-			binary.LittleEndian.PutUint64(buf[offV+idxOut*8:], math.Float64bits(g.V[idx]))
-			binary.LittleEndian.PutUint64(buf[offB+idxOut*8:], math.Float64bits(g.B[idx]))
-			buf[offS+idxOut] = g.Solid[idx]
-			idxOut++
-		}
-	}
-	return buf
-}
-
-func unpackSubGridBinary(w, h int, edges physics.EdgeFlags, buf []byte) (*physics.SubGrid, error) {
-	n := w * h
-	expected := n*4*8 + n
-	if len(buf) != expected {
-		return nil, fmt.Errorf("subgrid binary mismatch: got %d, want %d", len(buf), expected)
-	}
-	sg := physics.NewSubGrid(w, h, edges)
-	offH := 0
-	offU := n * 8
-	offV := n * 16
-	offB := n * 24
-	offS := n * 32
-	idxIn := 0
-	for y := 1; y <= h; y++ {
-		row := y * sg.Stride
-		for x := 1; x <= w; x++ {
-			idx := row + x
-			sg.HField[idx] = math.Float64frombits(binary.LittleEndian.Uint64(buf[offH+idxIn*8:]))
-			sg.U[idx] = math.Float64frombits(binary.LittleEndian.Uint64(buf[offU+idxIn*8:]))
-			sg.V[idx] = math.Float64frombits(binary.LittleEndian.Uint64(buf[offV+idxIn*8:]))
-			sg.B[idx] = math.Float64frombits(binary.LittleEndian.Uint64(buf[offB+idxIn*8:]))
-			sg.Solid[idx] = buf[offS+idxIn]
-			idxIn++
-		}
-	}
-	sg.ApplyGlobalBoundaryStatic()
-	sg.ApplyGlobalBoundaryH()
-	sg.ApplyGlobalBoundaryUV()
-	return sg, nil
 }
 
 // ---------- Coordinator Client Side (TCPTransport) ----------
@@ -552,6 +516,7 @@ type TCPTransport struct {
 	workerBinary    string
 	externalWorkers []string
 	plan            *partition.Plan
+	precision       physics.Precision
 	workers         []*tcpWorkerHandle
 	syncSeq         uint64
 }
@@ -685,12 +650,17 @@ func spawnLocalWorker(binaryPath string) (*tcpWorkerHandle, error) {
 }
 
 func (t *TCPTransport) Init(ctx context.Context, plan *partition.Plan, grids []*physics.SubGrid, netCfg NetConfig) error {
+	prec := physics.PrecisionF64
+	if len(grids) > 0 {
+		prec = grids[0].Precision
+	}
 	t.mu.Lock()
 	if err := t.ensureWorkerCount(plan.NodeCount); err != nil {
 		t.mu.Unlock()
 		return err
 	}
 	t.plan = plan
+	t.precision = prec
 	workers := append([]*tcpWorkerHandle(nil), t.workers...)
 	t.mu.Unlock()
 
@@ -707,12 +677,13 @@ func (t *TCPTransport) Init(ctx context.Context, plan *partition.Plan, grids []*
 		metaBytes, err := json.Marshal(wireInitReq{
 			Domain:        dom,
 			NeighborAddrs: nbAddrs,
+			Precision:     grids[i].Precision,
 			Net:           netCfg,
 		})
 		if err != nil {
 			return err
 		}
-		gridBytes := packSubGridBinary(grids[i])
+		gridBytes := grids[i].PackBinary()
 		payload := make([]byte, 4+len(metaBytes)+len(gridBytes))
 		binary.BigEndian.PutUint32(payload[0:4], uint32(len(metaBytes)))
 		copy(payload[4:4+len(metaBytes)], metaBytes)
@@ -762,15 +733,28 @@ func (t *TCPTransport) syncAllHalos(workers []*tcpWorkerHandle) error {
 	return nil
 }
 
-func (t *TCPTransport) Step(ctx context.Context, step uint64, params physics.Params, netCfg NetConfig, computeStats bool) ([]NodeStepMetrics, error) {
+func (t *TCPTransport) Step(ctx context.Context, step uint64, params physics.Params, netCfg NetConfig, overlapHalo bool, computeStats bool) ([]NodeStepMetrics, error) {
+	return t.StepBatch(ctx, step, 1, params, netCfg, overlapHalo, computeStats)
+}
+
+func (t *TCPTransport) StepBatch(ctx context.Context, startStep uint64, count int, params physics.Params, netCfg NetConfig, overlapHalo bool, computeStats bool) ([]NodeStepMetrics, error) {
+	if count <= 0 {
+		count = 1
+	}
 	t.mu.Lock()
 	workers := append([]*tcpWorkerHandle(nil), t.workers...)
 	t.mu.Unlock()
 
+	msgType := protocol.MsgStep
+	if count > 1 {
+		msgType = protocol.MsgStepBatch
+	}
 	payload, err := json.Marshal(wireStepReq{
-		Step:         step,
+		Step:         startStep,
+		Count:        count,
 		Params:       params,
 		Net:          netCfg,
+		OverlapHalo:  overlapHalo,
 		ComputeStats: computeStats,
 	})
 	if err != nil {
@@ -785,7 +769,7 @@ func (t *TCPTransport) Step(ctx context.Context, step uint64, params physics.Par
 		wg.Add(1)
 		go func(idx int, wh *tcpWorkerHandle) {
 			defer wg.Done()
-			_, resp, err := wh.rpc(protocol.MsgStep, payload)
+			_, resp, err := wh.rpc(msgType, payload)
 			if err != nil {
 				errCh <- err
 				return
@@ -812,6 +796,7 @@ func (t *TCPTransport) Step(ctx context.Context, step uint64, params physics.Par
 func (t *TCPTransport) GatherState(ctx context.Context) (*physics.GlobalState, error) {
 	t.mu.Lock()
 	plan := t.plan
+	prec := t.precision
 	workers := append([]*tcpWorkerHandle(nil), t.workers...)
 	t.mu.Unlock()
 
@@ -829,7 +814,7 @@ func (t *TCPTransport) GatherState(ctx context.Context) (*physics.GlobalState, e
 				errCh <- err
 				return
 			}
-			sg, err := unpackSubGridBinary(d.Rect.W, d.Rect.H, d.Edges, resp)
+			sg, err := physics.UnpackSubGridBinary(d.Rect.W, d.Rect.H, d.Edges, prec, resp)
 			if err != nil {
 				errCh <- err
 				return

@@ -138,13 +138,27 @@
             </select>
           </div>
           <div class="field">
-            <label>Steps / Tick</label>
+            <label>Batch Steps / Tick</label>
             <select id="selStepsPerTick" class="select full">
-              <option value="1">1×</option>
-              <option value="2" selected>2×</option>
-              <option value="4">4×</option>
-              <option value="8">8×</option>
+              <option value="1">1× (Lockstep)</option>
+              <option value="2" selected>2× (Batched)</option>
+              <option value="4">4× (Batched)</option>
+              <option value="8">8× (Batched)</option>
+              <option value="16">16× (Batched)</option>
             </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label>Solver Precision</label>
+            <select id="selPrecision" class="select full">
+              <option value="f64" selected>float64 (Exact)</option>
+              <option value="f32">float32 (Fast 2× BW)</option>
+            </select>
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end;padding-bottom:6px;">
+            <label class="chk"><input type="checkbox" id="chkOverlap" checked /> Overlap Halos</label>
           </div>
         </div>
       </div>
@@ -204,6 +218,8 @@
             <option value="partition">Partitioning: 2D Grid vs 1D Strips</option>
             <option value="latency">Network Latency Sensitivity</option>
             <option value="transport">Transport: Simulated vs Real TCP</option>
+            <option value="overlap">Halo Overlap: Blocking vs Non-Blocking</option>
+            <option value="precision">Precision: float64 vs float32</option>
           </select>
         </div>
         <div class="field">
@@ -228,6 +244,26 @@
         <div class="field">
           <label>Base Latency (ms)</label>
           <input id="bLatency" class="input" type="number" step="0.25" value="0" min="0" />
+        </div>
+        <div class="field">
+          <label>Precision</label>
+          <select id="bPrecision" class="select full">
+            <option value="f64" selected>float64</option>
+            <option value="f32">float32 (2× BW)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Batch Size</label>
+          <select id="bBatch" class="select full">
+            <option value="1" selected>1 (Lockstep)</option>
+            <option value="5">5 (Autonomous)</option>
+            <option value="10">10 (Autonomous)</option>
+            <option value="25">25 (Autonomous)</option>
+            <option value="50">50 (Autonomous)</option>
+          </select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;padding-bottom:6px;">
+          <label class="chk"><input type="checkbox" id="bOverlap" checked /> Overlap Halos</label>
         </div>
         <div class="field bench-actions">
           <button id="btnRunBench" class="btn primary">Run Benchmark</button>

@@ -85,6 +85,8 @@
     $('selTransport').value = cfg.transport;
     $('selPreset').value = cfg.preset;
     $('selGrid').value = String(cfg.gridW);
+    $('selPrecision').value = cfg.precision || 'f64';
+    $('chkOverlap').checked = cfg.overlapHalo !== false;
 
     document.querySelectorAll('#nodePills .pill').forEach((p) => {
       p.classList.toggle('active', Number(p.dataset.n) === cfg.nodeCount);
@@ -168,6 +170,10 @@
         showToast(`Switched transport → ${status.config.transport.toUpperCase()}`);
       } else if (patch.partition) {
         showToast(`Repartitioned → ${status.config.partition.toUpperCase()} (${status.plan.px}×${status.plan.py})`);
+      } else if (patch.precision) {
+        showToast(`Switched solver precision → ${status.config.precision.toUpperCase()}`);
+      } else if (typeof patch.overlapHalo === 'boolean') {
+        showToast(`Halo overlap → ${status.config.overlapHalo ? 'ON (non-blocking)' : 'OFF (blocking)'}`);
       }
     } catch (err) {
       showToast(`Error: ${err.message}`);
@@ -205,6 +211,12 @@
   });
   $('selStepsPerTick').addEventListener('change', () => {
     postJSON('/api/sim/speed', { stepsPerTick: Number($('selStepsPerTick').value), targetFps: 30 });
+  });
+  $('selPrecision').addEventListener('change', () => {
+    reconfigure({ precision: $('selPrecision').value });
+  });
+  $('chkOverlap').addEventListener('change', () => {
+    reconfigure({ overlapHalo: $('chkOverlap').checked });
   });
 
   // ---------- Virtual Network & Straggler Controls ----------
@@ -427,7 +439,8 @@
 
     if (cfg) {
       const trEl = $('kpiTransport');
-      trEl.textContent = cfg.transport === 'tcp' ? 'TCP PROC' : 'SIM NET';
+      const precTag = (cfg.precision || 'f64').toUpperCase();
+      trEl.textContent = `${cfg.transport === 'tcp' ? 'TCP' : 'SIM'} · ${precTag}`;
       trEl.classList.toggle('tcp', cfg.transport === 'tcp');
     }
     if (plan) {
@@ -563,6 +576,9 @@
       warmupSteps: 6,
       transport: $('bTransport').value,
       partition: '2d',
+      precision: $('bPrecision').value,
+      batchSize: Number($('bBatch').value) || 1,
+      overlapHalo: $('bOverlap').checked,
       net: { latencyMs: Number($('bLatency').value) || 0, stragglerNode: -1, stragglerFactor: 1 },
     };
     try {
